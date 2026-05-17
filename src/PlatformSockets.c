@@ -180,52 +180,86 @@ bool isSocketReadable(SOCKET s) {
 
 int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
     int err;
+    char* recvBuf;
+    int recvSize;
 
+    if (GatewayEnabled) {
+        recvSize = size + GATEWAY_TOKEN_LEN;
+        recvBuf = (char*)malloc(recvSize);
+        if (!recvBuf) return -1;
+    } else {
+        recvBuf = buffer;
+        recvSize = size;
+    }
     do {
         if (useSelect) {
             struct pollfd pfd;
 
-            // Wait up to 100 ms for the socket to be readable
             pfd.fd = s;
             pfd.events = POLLIN;
             err = pollSockets(&pfd, 1, UDP_RECV_POLL_TIMEOUT_MS);
             if (err <= 0) {
-                // Return if an error or timeout occurs
+                if (GatewayEnabled) free(recvBuf);
                 return err;
             }
 
-            // This won't block since the socket is readable
-            err = (int)recvfrom(s, buffer, size, 0, NULL, NULL);
+            err = (int)recvfrom(s, recvBuf, recvSize, 0, NULL, NULL);
         }
         else {
-            // The caller has already configured a timeout on this
-            // socket via SO_RCVTIMEO, so we can avoid a syscall
-            // for each packet.
-            err = (int)recvfrom(s, buffer, size, 0, NULL, NULL);
+            err = (int)recvfrom(s, recvBuf, recvSize, 0, NULL, NULL);
             if (err < 0 &&
                     (LastSocketError() == EWOULDBLOCK ||
                      LastSocketError() == EINTR ||
                      LastSocketError() == EAGAIN ||
          #if defined(LC_WINDOWS)
-                     // This error is specific to overlapped I/O which isn't even
-                     // possible to perform with recvfrom(). It seems to randomly
-                     // be returned instead of WSAETIMEDOUT on certain systems.
                      LastSocketError() == WSA_IO_PENDING ||
          #endif
                      LastSocketError() == ETIMEDOUT)) {
-                // Return 0 for timeout
+                if (GatewayEnabled) free(recvBuf);
                 return 0;
             }
         }
 
-    // We may receive an error due to a previous ICMP Port Unreachable error received
-    // by this socket. We want to ignore those and continue reading. If the remote party
-    // is really dead, ENet or TCP connection failures will trigger connection teardown.
 #if defined(LC_WINDOWS)
     } while (err < 0 && LastSocketError() == WSAECONNRESET);
 #else
     } while (err < 0 && LastSocketError() == ECONNREFUSED);
 #endif
+
+    if (GatewayEnabled && err > GATEWAY_TOKEN_LEN) {
+        int payloadLen = err - GATEWAY_TOKEN_LEN;
+        memcpy(buffer, recvBuf + GATEWAY_TOKEN_LEN, payloadLen);
+        free(recvBuf);
+
+        // Log the first packet seen on each local UDP port so we can confirm
+        // audio/video/control traffic actually arrives via the gateway.
+        static int loggedPorts[8];
+        static int loggedCount = 0;
+        struct sockaddr_storage localAddr;
+        SOCKADDR_LEN localLen = sizeof(localAddr);
+        if (getsockname(s, (struct sockaddr*)&localAddr, &localLen) == 0) {
+            unsigned short localPort = 0;
+            if (localAddr.ss_family == AF_INET) {
+                localPort = ntohs(((struct sockaddr_in*)&localAddr)->sin_port);
+            } else if (localAddr.ss_family == AF_INET6) {
+                localPort = ntohs(((struct sockaddr_in6*)&localAddr)->sin6_port);
+            }
+            int seen = 0;
+            for (int i = 0; i < loggedCount; i++) {
+                if (loggedPorts[i] == localPort) { seen = 1; break; }
+            }
+            if (!seen && loggedCount < (int)(sizeof(loggedPorts)/sizeof(loggedPorts[0]))) {
+                loggedPorts[loggedCount++] = localPort;
+                Limelog("Gateway: first UDP packet received on local port %u via gateway (payload %d bytes)\n",
+                        localPort, payloadLen);
+            }
+        }
+        return payloadLen;
+    } else if (GatewayEnabled) {
+        free(recvBuf);
+        if (err > 0) return 0;
+        return err;
+    }
 
     return err;
 }
@@ -565,6 +599,40 @@ Exit:
         return INVALID_SOCKET;
     }
 
+    if (GatewayEnabled) {
+        // Resolve which port we connected to so the log line is useful.
+        struct sockaddr_storage peerAddr;
+        SOCKADDR_LEN peerLen = sizeof(peerAddr);
+        unsigned short peerPort = 0;
+        char peerHost[64] = "?";
+        if (getpeername(s, (struct sockaddr*)&peerAddr, &peerLen) == 0) {
+            if (peerAddr.ss_family == AF_INET) {
+                struct sockaddr_in* sin = (struct sockaddr_in*)&peerAddr;
+                peerPort = ntohs(sin->sin_port);
+                inet_ntop(AF_INET, &sin->sin_addr, peerHost, sizeof(peerHost));
+            }
+            else if (peerAddr.ss_family == AF_INET6) {
+                struct sockaddr_in6* sin6 = (struct sockaddr_in6*)&peerAddr;
+                peerPort = ntohs(sin6->sin6_port);
+                inet_ntop(AF_INET6, &sin6->sin6_addr, peerHost, sizeof(peerHost));
+            }
+        }
+        Limelog("Gateway: TCP %s:%u connected, sending session token\n", peerHost, peerPort);
+
+        int sent = 0;
+        while (sent < GATEWAY_TOKEN_LEN) {
+            int ret = (int)send(s, &GatewayToken[sent], GATEWAY_TOKEN_LEN - sent, 0);
+            if (ret <= 0) {
+                Limelog("Failed to send gateway token\n");
+                closeSocket(s);
+                SetLastSocketError(-1);
+                return INVALID_SOCKET;
+            }
+            sent += ret;
+        }
+        Limelog("Gateway: token sent on TCP %s:%u (%d bytes)\n", peerHost, peerPort, sent);
+    }
+
     return s;
 }
 
@@ -619,6 +687,45 @@ int sendMtuSafe(SOCKET s, char* buffer, int size) {
     }
 
     return bytesSent;
+}
+
+int sendUdpSocket(SOCKET s, const char* buffer, int size, struct sockaddr* addr, SOCKADDR_LEN addrLen) {
+    if (GatewayEnabled) {
+        int totalLen = GATEWAY_TOKEN_LEN + size;
+        char* pkt = (char*)malloc(totalLen);
+        if (!pkt) return -1;
+
+        memcpy(pkt, GatewayToken, GATEWAY_TOKEN_LEN);
+        memcpy(pkt + GATEWAY_TOKEN_LEN, buffer, size);
+
+        int ret = (int)sendto(s, pkt, totalLen, 0, addr, addrLen);
+        free(pkt);
+
+        // Log the first packet sent to each peer port so we can confirm
+        // every UDP channel (video/audio/control) is going via the gateway.
+        static int loggedPorts[8];
+        static int loggedCount = 0;
+        unsigned short peerPort = 0;
+        char peerHost[64] = "?";
+        if (addr->sa_family == AF_INET) {
+            peerPort = ntohs(((struct sockaddr_in*)addr)->sin_port);
+            inet_ntop(AF_INET, &((struct sockaddr_in*)addr)->sin_addr, peerHost, sizeof(peerHost));
+        } else if (addr->sa_family == AF_INET6) {
+            peerPort = ntohs(((struct sockaddr_in6*)addr)->sin6_port);
+            inet_ntop(AF_INET6, &((struct sockaddr_in6*)addr)->sin6_addr, peerHost, sizeof(peerHost));
+        }
+        int seen = 0;
+        for (int i = 0; i < loggedCount; i++) {
+            if (loggedPorts[i] == peerPort) { seen = 1; break; }
+        }
+        if (!seen && loggedCount < (int)(sizeof(loggedPorts)/sizeof(loggedPorts[0]))) {
+            loggedPorts[loggedCount++] = peerPort;
+            Limelog("Gateway: first UDP packet sent to %s:%u via gateway (payload %d bytes, on-wire %d bytes)\n",
+                    peerHost, peerPort, size, totalLen);
+        }
+        return ret > GATEWAY_TOKEN_LEN ? ret - GATEWAY_TOKEN_LEN : ret;
+    }
+    return (int)sendto(s, buffer, size, 0, addr, addrLen);
 }
 
 int enableNoDelay(SOCKET s) {

@@ -37,6 +37,20 @@ uint32_t EncryptionFeaturesSupported;
 uint32_t EncryptionFeaturesRequested;
 uint32_t EncryptionFeaturesEnabled;
 
+int GatewayEnabled;
+char GatewayToken[GATEWAY_TOKEN_LEN + 1];
+
+void LiSetGatewayMode(const char* token) {
+    GatewayEnabled = 1;
+    memset(GatewayToken, 0, sizeof(GatewayToken));
+    memcpy(GatewayToken, token, GATEWAY_TOKEN_LEN);
+}
+
+void LiClearGatewayMode(void) {
+    GatewayEnabled = 0;
+    memset(GatewayToken, 0, sizeof(GatewayToken));
+}
+
 // Connection stages
 static const char* stageNames[STAGE_MAX] = {
     "none",
@@ -345,25 +359,37 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     Limelog("Resolving host name...");
     ListenerCallbacks.stageStarting(STAGE_NAME_RESOLUTION);
     LC_ASSERT(RtspPortNumber != 0);
-    if (RtspPortNumber != 48010) {
-        // If we have an alternate RTSP port, use that as our test port. The host probably
-        // isn't listening on 47989 or 47984 anyway, since they're using alternate ports.
+    if (GatewayEnabled) {
+        // The gateway only listens on a single address family (typically IPv4 on
+        // 0.0.0.0). On systems where the configured gateway hostname resolves to
+        // multiple address families (e.g. macOS where "localhost" returns both
+        // ::1 and 127.0.0.1), we must probe each candidate to make sure we end
+        // up using one the gateway is actually accepting on, otherwise the
+        // RTSP handshake will fail with ECONNREFUSED.
+        err = resolveHostName(serverInfo->address, AF_UNSPEC,
+                              TCP_PORT_FLAG_ALWAYS_TEST | RtspPortNumber,
+                              &RemoteAddr, &AddrLen);
+        if (err != 0) {
+            // The RTSP port may not be reachable yet; fall back to the HTTPS
+            // port which the gateway is always listening on after startup.
+            err = resolveHostName(serverInfo->address, AF_UNSPEC,
+                                  TCP_PORT_FLAG_ALWAYS_TEST | 47984,
+                                  &RemoteAddr, &AddrLen);
+        }
+        if (err != 0) {
+            // Last resort: take whatever address resolution returns first.
+            err = resolveHostName(serverInfo->address, AF_UNSPEC, 0,
+                                  &RemoteAddr, &AddrLen);
+        }
+    }
+    else if (RtspPortNumber != 48010) {
         err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspPortNumber, &RemoteAddr, &AddrLen);
         if (err != 0) {
-            // Sleep for a second and try again. It's possible that we've attempt to connect
-            // before the host has gotten around to listening on the RTSP port. Give it some
-            // time before retrying.
             PltSleepMs(1000);
             err = resolveHostName(serverInfo->address, AF_UNSPEC, RtspPortNumber, &RemoteAddr, &AddrLen);
         }
     }
     else {
-        // We use TCP 47984 and 47989 first here because we know those should always be listening
-        // on hosts using the standard ports.
-        //
-        // TCP 48010 is a last resort because:
-        // a) it's not always listening and there's a race between listen() on the host and our connect()
-        // b) it's not used at all by certain host versions which perform RTSP over ENet
         err = resolveHostName(serverInfo->address, AF_UNSPEC, 47984, &RemoteAddr, &AddrLen);
         if (err != 0) {
             err = resolveHostName(serverInfo->address, AF_UNSPEC, 47989, &RemoteAddr, &AddrLen);
