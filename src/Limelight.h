@@ -965,6 +965,11 @@ void LiRequestIdrFrame(void);
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 uint32_t LiGetHostFeatureFlags(void);
 
+// Gateway proxy support - call before LiStartConnection() to route through a gateway.
+// Token must be exactly 36 characters (UUID format).
+void LiSetGatewayMode(const char* token);
+void LiClearGatewayMode(void);
+
 #ifdef __cplusplus
 }
 #endif
